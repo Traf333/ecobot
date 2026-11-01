@@ -7,7 +7,7 @@ use std::fs::File;
 use std::io::{BufRead, BufReader};
 use surrealdb::sql::Thing;
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BinLocation {
     pub id: Thing,
     pub latitude: f64,
@@ -93,40 +93,97 @@ struct ESSOOptions {
     preset: String,
 }
 
-pub async fn store_esso_points() -> Result<bool> {
-    println!("Synchronising ESSO points");
-    // Fetch data from URL
-    let url = "https://new.esoo39.ru/wp-content/themes/appointment/js/data.js?v=0.72";
+// The site was rebuilt in 2026; the old WordPress URL (/wp-content/themes/appointment/js/data.js) now returns 404.
+pub const ESSO_DATA_URL: &str = "https://new.esoo39.ru/js/maps/data.js?v=0.94";
+
+/// A recycling point as published by ESSO, already mapped to our fields.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EssoPoint {
+    pub esso_id: String,
+    pub latitude: f64,
+    pub longitude: f64,
+    pub address: String,
+    pub preset: String,
+}
+
+pub async fn fetch_esso_points() -> Result<Vec<EssoPoint>> {
     let client = reqwest::Client::new();
-    let response = client.get(url).send().await?.json::<ESSOResponse>().await?;
+    let response = client
+        .get(ESSO_DATA_URL)
+        .send()
+        .await?
+        .error_for_status()?
+        .json::<ESSOResponse>()
+        .await?;
 
-    // Extract features array
-    let features = response.features;
-
-    let mut success_count = 0;
-    let mut total_count = 0;
-
-    // remove all bin locations
-    DB.query("DELETE FROM bin_location").await?;
-
-    let result = features
+    response
+        .features
         .into_iter()
         .map(|feature| {
-            return serde_json::json!({
-                "latitude": feature.geometry.coordinates[1],
-                "longitude": feature.geometry.coordinates[0],
-                "address": feature.properties.iconCaption,
-                "preset": feature.options.preset
-            });
+            let [longitude, latitude] = feature.geometry.coordinates[..] else {
+                return Err(anyhow!("ESSO feature {} has malformed coordinates", feature.id));
+            };
+            Ok(EssoPoint {
+                esso_id: feature.id,
+                latitude,
+                longitude,
+                address: feature.properties.iconCaption,
+                preset: feature.options.preset,
+            })
         })
-        .collect::<Vec<serde_json::Value>>();
+        .collect()
+}
 
-    let sql = "INSERT INTO bin_location $data;";
-    let mut response = DB.query(sql).bind(("data", result)).await?;
+pub async fn get_all_bin_locations() -> Result<Vec<BinLocation>> {
+    let bins: Vec<BinLocation> = DB.select("bin_location").await?;
+    Ok(bins)
+}
 
-    let inserted: Vec<BinLocation> = response.take(0)?;
-    println!("Inserted {} records", inserted.len());
-    Ok(true)
+/// Mirrors the filter in `get_bin_locations`: points users never get shown.
+pub fn is_hidden_from_users(address: &str, preset: &str) -> bool {
+    address.contains("Советск") || preset == "islands#darkOrangeIcon"
+}
+
+fn point_json(point: &EssoPoint) -> serde_json::Value {
+    serde_json::json!({
+        "latitude": point.latitude,
+        "longitude": point.longitude,
+        "address": point.address,
+        "preset": point.preset
+    })
+}
+
+/// Applies a sync in one transaction: `updates` are (record id, new data), `removed` are record ids.
+pub async fn apply_esso_changes(
+    updates: &[(String, EssoPoint)],
+    removed: &[String],
+    added: &[EssoPoint],
+) -> Result<()> {
+    let mut sql = String::from("BEGIN TRANSACTION;\n");
+    if !updates.is_empty() {
+        sql.push_str("FOR $u IN $updates { UPDATE type::thing('bin_location', $u.id) MERGE $u.data; };\n");
+    }
+    if !removed.is_empty() {
+        sql.push_str("FOR $id IN $removed { DELETE type::thing('bin_location', $id); };\n");
+    }
+    if !added.is_empty() {
+        sql.push_str("INSERT INTO bin_location $added;\n");
+    }
+    sql.push_str("COMMIT TRANSACTION;");
+
+    let updates: Vec<serde_json::Value> = updates
+        .iter()
+        .map(|(id, point)| serde_json::json!({ "id": id, "data": point_json(point) }))
+        .collect();
+    let added: Vec<serde_json::Value> = added.iter().map(point_json).collect();
+
+    DB.query(sql)
+        .bind(("updates", updates))
+        .bind(("removed", removed.to_vec()))
+        .bind(("added", added))
+        .await?
+        .check()?;
+    Ok(())
 }
 
 pub fn main_point() -> BinLocation {

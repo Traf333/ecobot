@@ -13,6 +13,7 @@ mod commands;
 mod db;
 mod handlers;
 mod route;
+mod sync;
 mod users;
 
 fn init_logging() {
@@ -50,13 +51,11 @@ async fn main() -> anyhow::Result<()> {
         env::var("TELOXIDE_TOKEN").expect("TELOXIDE_TOKEN should be set in environment");
 
     db::connect_db().await.expect("Database connection fails");
-    // db::store_esso_points()
-    //     .await
-    //     .expect("Failed to store ESSO points");
 
     log::info!("Database connected successfully");
 
     let bot = Bot::new(&telegram_bot_token);
+    sync::spawn_daily_sync(bot.clone());
     log::info!("Bot initialized, starting dispatcher...");
 
     let handler = dptree::entry()

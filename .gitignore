@@ -4,3 +4,5 @@
 Secrets*.toml
 !Secrets.example.toml
 *.csv
+bin_location_backup_*.json
+
